@@ -24,6 +24,8 @@ static const char *TAG = "ra_web";
 /* Single-file dashboard, embedded from main/web/index.html (EMBED_TXTFILES). */
 extern const char index_html_start[] asm("_binary_index_html_start");
 extern const char index_html_end[]   asm("_binary_index_html_end");
+extern const char home_html_start[] asm("_binary_home_html_start");
+extern const char home_html_end[]   asm("_binary_home_html_end");
 
 /* Unlock jingle, embedded from main/web/snd.mp3 (EMBED_FILES — binary, no
  * null terminator, so the length MUST come from the start/end symbols). */
@@ -692,6 +694,14 @@ static esp_err_t root_get(httpd_req_t *req)
     return httpd_resp_send(req, index_html_start, len);
 }
 
+static esp_err_t home_get(httpd_req_t *req)
+{
+    s_last_fetch_ms = now_ms();
+    const size_t len = (size_t)(home_html_end - home_html_start);
+    httpd_resp_set_type(req, "text/html");
+    return httpd_resp_send(req, home_html_start, len);
+}
+
 static esp_err_t snd_get(httpd_req_t *req)
 {
     const size_t len = (size_t)(snd_mp3_end - snd_mp3_start);
@@ -778,6 +788,12 @@ void ra_web_init(void)
     root.method = HTTP_GET;
     root.handler = root_get;
 
+    httpd_uri_t home;
+    memset(&home, 0, sizeof(home));
+    home.uri = "/home";
+    home.method = HTTP_GET;
+    home.handler = home_get;
+
     httpd_uri_t st;
     memset(&st, 0, sizeof(st));
     st.uri = "/api/state";
@@ -810,6 +826,7 @@ void ra_web_init(void)
     lg.handler = log_get;
 
     httpd_register_uri_handler(s_server, &root);
+    httpd_register_uri_handler(s_server, &home);
     httpd_register_uri_handler(s_server, &st);
     httpd_register_uri_handler(s_server, &snd);
     httpd_register_uri_handler(s_server, &ws);
