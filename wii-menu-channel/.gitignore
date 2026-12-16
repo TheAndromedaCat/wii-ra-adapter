@@ -1,0 +1,11 @@
+build/
+dolphin-test-profile/
+dolphin-mock-profile/
+__pycache__/
+*.pyc
+*.dol
+*.elf
+*.map
+assets/verdana_bitmap.bin
+assets/logo_runtime.rgba
+out/

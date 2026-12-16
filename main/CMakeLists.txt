@@ -30,7 +30,7 @@ idf_component_register(
         esp_http_server
         mdns
     # LAN dashboard (ra_web): single-file HTML embedded into flash, served at "/".
-    EMBED_TXTFILES "web/index.html"
+    EMBED_TXTFILES "web/index.html" "web/home.html"
     # Unlock jingle played by the dashboard page, served at "/snd.mp3".
     EMBED_FILES "web/snd.mp3"
 )

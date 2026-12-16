@@ -1,0 +1,40 @@
+name: Wii RA software checks
+on:
+  pull_request:
+  push:
+    branches: [feature/wii-home-achievements]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  host-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install Pillow for offline artwork fixtures
+        run: python -m pip install 'Pillow>=10,<14'
+      - name: Run achievement protocol tests
+        run: |
+          python -m unittest discover -s tests -p 'test_*.py' -v
+          cc -std=c11 -Wall -Wextra -Werror tests/achievement_page_test.c -o /tmp/ra-ach-test
+          /tmp/ra-ach-test
+      - name: Run account exporter tests
+        run: python -m unittest discover -s wii-menu-channel/tests -p 'test_*.py' -v
+
+  firmware-build:
+    runs-on: ubuntu-latest
+    container:
+      image: espressif/idf:release-v5.4
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure and build ESP32-S3 (no flash)
+        shell: bash
+        run: |
+          source /opt/esp/idf/export.sh
+          idf.py set-target esp32s3
+          idf.py build
