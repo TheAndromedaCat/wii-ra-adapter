@@ -36,3 +36,18 @@ The page is a browser interface, not a Wii or Wii U in-game overlay. It does not
 ## Release gates
 
 Build ESP-IDF adapter firmware, WiiFlow, cIOS and Nintendont. Test original Wii, Wii U vWii, multiple games and controllers, frame budget, pause/resume, adapter disconnection, huge achievement sets, and failure fallback. Do not flash or install untested firmware/IOS.
+## Metadata paging transport (new WIP)
+
+A new read-only command 0x0C requests page number (BE16) and one refresh nonce.
+The response holds a 6-byte legacy RA header plus a 216-byte, versioned page:
+two entries maximum, each with ID, points, unlock state, percent, a bounded
+title, and a bounded description. The page flags indicate BUSY or READY.
+The core responsible for achievement evaluation builds an immutable snapshot
+on demand; the console-facing EXI task only copies cached bytes. List building
+is throttled to at most one page per 400 ms, with no network access or client
+allocation from the EXI handler. An older firmware rejects this command;
+the WiiFlow caller treats unsupported or malformed packets as failures.
+
+This is the groundwork for a paused in-game achievement browser. The firmware
+build and real Wii/ESP32 hardware timings still need verification, and no HOME
+button hook is shipped.

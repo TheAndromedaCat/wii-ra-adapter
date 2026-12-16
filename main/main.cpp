@@ -70,6 +70,7 @@ Unlock LED:               WS2812 RGB GPIO48        yellow user LED GPIO21 (activ
 // Project headers
 #include "board_config.h"   // BOARD_VARIANT switch: EXI pin map + LED back-end
 #include "gc_ra_protocol.h"
+#include "ra_achievement_page.h"
 #include "exi_spi_slave.h"
 #include "ra_http.h"
 #include "ra_web.h"
@@ -1605,6 +1606,38 @@ extern "C" void rc_u1_invalidate(uint32_t idx) {
 rc_client_t *g_client = NULL;
 static void *g_callback_userdata = &g_client;
 
+/* Cross-core, demand-driven achievement page cache.
+ * EXI owns requests (Core 1); rc_client owns rendering (loop/Core 0).
+ * No client access or heap allocation from the EXI request handler. */
+static portMUX_TYPE g_ach_menu_mux = portMUX_INITIALIZER_UNLOCKED;
+static uint16_t g_ach_menu_wanted_page = 0;
+static uint8_t g_ach_menu_wanted_nonce = 0;
+static bool g_ach_menu_requested = false;
+static bool g_ach_menu_ready = false;
+static ra_ach_page_t g_ach_menu_cache = {};
+
+static void ra_ach_menu_reset() {
+    portENTER_CRITICAL(&g_ach_menu_mux);
+    g_ach_menu_requested = false;
+    g_ach_menu_ready = false;
+    portEXIT_CRITICAL(&g_ach_menu_mux);
+}
+static void ra_ach_menu_snapshot(uint16_t page, uint8_t nonce, ra_ach_page_t *out) {
+    memset(out, 0, sizeof(*out));
+    out->version = RA_ACH_PAGE_VERSION;
+    ra_ach_write_be16(out->page_be, page);
+    out->nonce = nonce;
+    portENTER_CRITICAL(&g_ach_menu_mux);
+    if (!g_ach_menu_requested || g_ach_menu_wanted_page != page ||
+        g_ach_menu_wanted_nonce != nonce) {
+        g_ach_menu_wanted_page = page;
+        g_ach_menu_wanted_nonce = nonce;
+        g_ach_menu_requested = true;
+        g_ach_menu_ready = false;
+    }
+    if (g_ach_menu_ready) memcpy(out, &g_ach_menu_cache, sizeof(*out));
+    portEXIT_CRITICAL(&g_ach_menu_mux);
+}
 String gameName = "not identified";
 String gameId = "0";
 TaskHandle_t taskCore1Handle = NULL;
@@ -6138,6 +6171,26 @@ void handle_exi_command(const uint8_t *rx_data, size_t rx_len) {
             break;
         }
 
+        case RA_CMD_GET_ACH_PAGE: {
+            /* Three request bytes: page BE16 + refresh nonce. Fixed-size
+             * response allows EXI clients to bound their reads. */
+            if (rx_len < sizeof(ra_gc_header_t) + 3u) break;
+            const uint16_t page = (uint16_t)((rx_data[4] << 8) | rx_data[5]);
+            const uint8_t nonce = rx_data[6];
+            ra_ach_page_t result;
+            ra_ach_menu_snapshot(page, nonce, &result);
+            ra_esp_header_t resp = {};
+            resp.magic = RA_MAGIC_ESP_TO_GC;
+            resp.status = (uint8_t)state;
+            resp.event_type = RA_EVT_NONE;
+            resp.data_len = ra_host_to_be16((uint16_t)sizeof(result));
+            uint8_t wire[7 + sizeof(resp) + sizeof(result)];
+            memset(wire, 0xFF, 7); /* GC writes a 7-byte request first */
+            memcpy(wire + 7, &resp, sizeof(resp));
+            memcpy(wire + 7 + sizeof(resp), &result, sizeof(result));
+            exi_spi_prepare_response(wire, sizeof(wire));
+            break;
+        }
         case RA_CMD_STATUS: {
             ra_esp_header_t resp;
             resp.magic = RA_MAGIC_ESP_TO_GC;
@@ -6763,6 +6816,91 @@ static void build_and_publish_web_json(void) {
 #endif
 
 // ============================================================================
+/* Truncate strings on a UTF-8 character boundary (not inside a codepoint). */
+static void ra_ach_menu_copy_text(char *dst, size_t cap, const char *src) {
+    if (!cap) return;
+    size_t i = 0;
+    if (src) while (*src && i + 1 < cap) {
+        const unsigned char lead = (unsigned char)*src;
+        size_t width = (lead < 0x80) ? 1u
+                     : ((lead & 0xE0) == 0xC0) ? 2u
+                     : ((lead & 0xF0) == 0xE0) ? 3u
+                     : ((lead & 0xF8) == 0xF0) ? 4u : 1u;
+        if (i + width >= cap) break;
+        size_t j = 1;
+        for (; j < width; ++j) {
+            if (!src[j] || (((unsigned char)src[j] & 0xC0) != 0x80)) break;
+        }
+        if (j != width) { ++src; continue; }
+        memcpy(dst + i, src, width);
+        i += width;
+        src += width;
+    }
+    dst[i] = 0;
+}
+/* Builds a bounded page ONLY from the rc_client owner (loop/Core 0).
+ * The EXI worker only copies the cache and never touches rc_client. */
+static void ra_ach_menu_service() {
+    uint16_t page = 0;
+    uint8_t nonce = 0;
+    bool needed = false;
+    portENTER_CRITICAL(&g_ach_menu_mux);
+    needed = g_ach_menu_requested && !g_ach_menu_ready;
+    if (needed) {
+        page = g_ach_menu_wanted_page;
+        nonce = g_ach_menu_wanted_nonce;
+    }
+    portEXIT_CRITICAL(&g_ach_menu_mux);
+    if (!needed || !g_client || state < STATE_GAME_LOADED ||
+        !rc_client_get_game_info(g_client)) return;
+    /* Rate-limit expensive list enumeration even if a client floods requests. */
+    static uint32_t last_build_ms = 0;
+    const uint32_t now_ms = millis();
+    if (now_ms - last_build_ms < 400u) return;
+    last_build_ms = now_ms;
+
+    rc_client_achievement_list_t *list = rc_client_create_achievement_list(
+        g_client, RC_CLIENT_ACHIEVEMENT_CATEGORY_CORE,
+        RC_CLIENT_ACHIEVEMENT_LIST_GROUPING_LOCK_STATE);
+    if (!list) return;
+    ra_ach_page_t result = {};
+    result.version = RA_ACH_PAGE_VERSION;
+    result.flags = RA_ACH_PAGE_READY;
+    result.nonce = nonce;
+    ra_ach_write_be16(result.page_be, page);
+    uint32_t total = 0;
+    for (uint32_t b = 0; b < list->num_buckets; ++b)
+        total += list->buckets[b].num_achievements;
+    ra_ach_write_be16(result.total_be, (uint16_t)(total > 65535u ? 65535u : total));
+    const uint32_t first = (uint32_t)page * RA_ACH_PAGE_SIZE;
+    uint32_t position = 0;
+    for (uint32_t b = 0; b < list->num_buckets && result.count < RA_ACH_PAGE_SIZE; ++b) {
+        const rc_client_achievement_bucket_t *bucket = &list->buckets[b];
+        for (uint32_t i = 0; i < bucket->num_achievements; ++i, ++position) {
+            if (position < first) continue;
+            if (result.count == RA_ACH_PAGE_SIZE) break;
+            const rc_client_achievement_t *a = bucket->achievements[i];
+            ra_ach_page_entry_t *entry = &result.entries[result.count++];
+            ra_ach_write_be32(entry->id_be, a->id);
+            ra_ach_write_be16(entry->points_be,
+                (uint16_t)(a->points > 65535u ? 65535u : a->points));
+            entry->unlocked = a->unlocked ? 1 : 0;
+            entry->percent = (a->measured_percent > 0)
+                ? (uint8_t)(a->measured_percent > 100 ? 100 : a->measured_percent) : 0;
+            ra_ach_menu_copy_text(entry->title, sizeof(entry->title), a->title);
+            ra_ach_menu_copy_text(entry->description, sizeof(entry->description),
+                                  a->description);
+        }
+    }
+    rc_client_destroy_achievement_list(list);
+    portENTER_CRITICAL(&g_ach_menu_mux);
+    if (g_ach_menu_requested && g_ach_menu_wanted_page == page &&
+        g_ach_menu_wanted_nonce == nonce) {
+        memcpy(&g_ach_menu_cache, &result, sizeof(result));
+        g_ach_menu_ready = true;
+    }
+    portEXIT_CRITICAL(&g_ach_menu_mux);
+}
 // Game loading - runs on Core 0 when state == STATE_LOADING_GAME
 // ============================================================================
 
@@ -7463,6 +7601,7 @@ static void release_game_buffers(void) {
     g_rc_doframe_save_cap  = 0;
     free(g_memref_save); g_memref_save = NULL;
     free(g_rc_doframe_undo_ptrs); g_rc_doframe_undo_ptrs = NULL;
+    ra_ach_menu_reset();
     /* Dashboard JSON (grow-only render buffers; rebuilt on the next publish) */
 #if RA_WEB_DASHBOARD
     free(g_web_json); g_web_json = NULL; g_web_json_cap = 0;
@@ -8948,6 +9087,7 @@ void loop() {
     /* Deliver finished HTTP responses to rc_client (callbacks run HERE,
      * on the same task as do_frame — rc_client is not thread-safe). */
     http_drain_done();
+    ra_ach_menu_service();
 
 #if RA_WEB_DASHBOARD
     /* Refresh the web dashboard snapshot ~1 Hz. Runs on THIS task (the rc_client
